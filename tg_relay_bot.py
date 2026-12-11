@@ -36,6 +36,14 @@ def init_db():
     if "last_admin_message_id" not in columns:
         con.execute("ALTER TABLE contacts ADD COLUMN last_admin_message_id INTEGER")
     con.execute("CREATE TABLE IF NOT EXISTS relay_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS ad_quarantine ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, received_at INTEGER NOT NULL, user_chat_id INTEGER NOT NULL, "
+        "label TEXT NOT NULL, source_message_id INTEGER NOT NULL, content_type TEXT NOT NULL, "
+        "text_preview TEXT NOT NULL, matched_rules TEXT NOT NULL, risk_score INTEGER NOT NULL, "
+        "status TEXT NOT NULL DEFAULT 'quarantined', UNIQUE(user_chat_id, source_message_id))"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_ad_quarantine_day ON ad_quarantine(received_at, status)")
     # Preserve historical contacts from the old reply map so the first message
     # after this upgrade is correctly marked as returning, not new.
     con.execute(
@@ -58,11 +66,57 @@ def user_label(user: dict) -> str:
     return f"{name or '未命名'}｜{username}｜ID {user.get('id', '?')}"
 
 
+AD_RULES = {
+    "gambling": (4, ("分分彩", "时时彩", "下注", "博彩", "赌博", "赌彩平台", "开奖")),
+    "solicitation": (3, ("开户员", "代理开户", "致富频道", "稳定挂机", "挂机项目", "自动下注", "人工计划")),
+    "bulk_marketing": (2, ("群发器", "免费使用", "稳赚", "躺赚", "日赚", "带单")),
+}
+
+
+def message_text(message: dict) -> str:
+    return str(message.get("text") or message.get("caption") or "").strip()
+
+
+def ad_assessment(message: dict) -> tuple[int, list[str]]:
+    text = message_text(message).lower()
+    if not text:
+        return 0, []
+    score, rules = 0, []
+    for name, (points, words) in AD_RULES.items():
+        hits = [word for word in words if word in text]
+        if hits:
+            score += points
+            rules.append(f"{name}:{','.join(hits)}")
+    handles = set(__import__("re").findall(r"(?<![\w@])@[A-Za-z0-9_]{4,}", text))
+    if len(handles) >= 2:
+        score += 2
+        rules.append(f"multi_handle:{len(handles)}")
+    links = __import__("re").findall(r"(?:https?://|t\.me/)[^\s]+", text)
+    if links and (score >= 3 or len(handles) >= 1):
+        score += 1
+        rules.append("promotion_link")
+    return score, rules
+
+
+def quarantine_ad(con, message: dict, label: str, score: int, rules: list[str]) -> None:
+    text = message_text(message)
+    preview = " ".join(text.split())[:500] if text else "[非文本内容]"
+    content_type = "text" if message.get("text") else ("caption" if message.get("caption") else "media")
+    con.execute(
+        "INSERT OR IGNORE INTO ad_quarantine "
+        "(received_at,user_chat_id,label,source_message_id,content_type,text_preview,matched_rules,risk_score) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (int(time.time()), message["chat"]["id"], label, message["message_id"], content_type, preview, "; ".join(rules), score),
+    )
+    con.commit()
+
+
 def forward_to_admin(con, message: dict):
     user = message.get("from") or {}
     chat_id = message["chat"]["id"]
     label = user_label(user)
     now = int(time.time())
+    score, rules = ad_assessment(message)
     known_row = con.execute("SELECT last_admin_message_id FROM contacts WHERE user_chat_id = ?", (chat_id,)).fetchone()
     known = known_row is not None
     previous_message_id = known_row[0] if known_row else None
@@ -79,6 +133,12 @@ def forward_to_admin(con, message: dict):
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (str(chat_id),),
     )
+
+    # Scores >= 5 require either an explicit gambling/solicitation phrase or
+    # several independent spam signals; quarantine without contacting admin.
+    if score >= 5:
+        quarantine_ad(con, message, label, score, rules)
+        return
 
     if switched:
         prefix = "🆕 新联系人" if not known else "📨 已联系过的联系人"
@@ -108,6 +168,25 @@ def reply_to_user(con, message: dict):
     return True
 
 
+def notify_daily_ad_summary(con) -> None:
+    local_day = time.strftime("%Y-%m-%d", time.localtime())
+    state_key = "ad_summary_sent:" + local_day
+    if con.execute("SELECT 1 FROM relay_state WHERE key = ?", (state_key,)).fetchone():
+        return
+    start = int(time.mktime(time.strptime(local_day, "%Y-%m-%d")))
+    end = start + 86400
+    row = con.execute(
+        "SELECT COUNT(*), COALESCE(MAX(risk_score),0) FROM ad_quarantine "
+        "WHERE received_at >= ? AND received_at < ? AND status = 'quarantined'", (start, end)
+    ).fetchone()
+    count, max_score = row
+    if count:
+        api("sendMessage", chat_id=ADMIN_CHAT_ID,
+            text=f"🛡️ 广告过滤日报｜{local_day}\n已隔离疑似广告 {count} 条（最高风险分 {max_score}）。")
+    con.execute("INSERT OR REPLACE INTO relay_state (key, value) VALUES (?, ?)", (state_key, str(int(time.time()))))
+    con.commit()
+
+
 def main():
     if not TOKEN:
         raise SystemExit("TG_RELAY_BOT_TOKEN is empty; configure /etc/tg-relay-bot.env before starting")
@@ -120,6 +199,9 @@ def main():
     print(f"relay bot @{me.get('username', '?')} started", flush=True)
     while True:
         try:
+            # One summary at/after local midnight; no message is sent when no ads were quarantined.
+            if time.localtime().tm_hour == 0:
+                notify_daily_ad_summary(con)
             updates = api("getUpdates", offset=offset, timeout=35, allowed_updates=json.dumps(["message"]))
             for update in updates:
                 offset = update["update_id"] + 1
