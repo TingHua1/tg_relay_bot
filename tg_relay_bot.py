@@ -168,6 +168,66 @@ def reply_to_user(con, message: dict):
     return True
 
 
+def admin_ad_command(con, message: dict) -> bool:
+    """Handle /ads, /release <id>, and /drop <id> from the administrator."""
+    text = (message.get("text") or "").strip()
+    command, _, arg = text.partition(" ")
+    command = command.lower().split("@", 1)[0]
+    arg = arg.strip()
+    if command not in {"/ads", "/release", "/drop"}:
+        return False
+    if command == "/ads":
+        try:
+            limit = int(arg or "20")
+        except ValueError:
+            limit = 20
+        limit = max(1, min(limit, 50))
+        rows = con.execute(
+            "SELECT id, received_at, label, text_preview, matched_rules, risk_score FROM ad_quarantine "
+            "WHERE status = 'quarantined' ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        if not rows:
+            api("sendMessage", chat_id=ADMIN_CHAT_ID, text="🛡️ 当前没有待处理的广告隔离记录。")
+            return True
+        parts = [f"🛡️ 待处理广告隔离记录（最近 {len(rows)} 条）"]
+        for record_id, received_at, label, preview, rules, score in rows:
+            when = time.strftime("%m-%d %H:%M", time.localtime(received_at))
+            preview = " ".join((preview or "").split())[:120]
+            parts.append(f"#{record_id}｜{when}｜风险{score}\n{label}\n{preview}\n规则：{rules}")
+        body = "\n\n".join(parts)
+        for start in range(0, len(body), 3500):
+            api("sendMessage", chat_id=ADMIN_CHAT_ID, text=body[start:start + 3500])
+        return True
+    if not arg.isdigit():
+        api("sendMessage", chat_id=ADMIN_CHAT_ID, text=f"用法：{command} <记录ID>")
+        return True
+    record_id = int(arg)
+    row = con.execute("SELECT user_chat_id, label, source_message_id, status FROM ad_quarantine WHERE id = ?", (record_id,)).fetchone()
+    if not row:
+        api("sendMessage", chat_id=ADMIN_CHAT_ID, text=f"未找到隔离记录 #{record_id}。")
+        return True
+    user_chat_id, label, source_message_id, status = row
+    if status != "quarantined":
+        api("sendMessage", chat_id=ADMIN_CHAT_ID, text=f"记录 #{record_id} 当前状态：{status}。")
+        return True
+    if command == "/drop":
+        con.execute("UPDATE ad_quarantine SET status = 'dropped' WHERE id = ?", (record_id,))
+        con.commit()
+        api("sendMessage", chat_id=ADMIN_CHAT_ID, text=f"已丢弃隔离记录 #{record_id}（{label}）。")
+        return True
+    try:
+        forwarded = api("forwardMessage", chat_id=ADMIN_CHAT_ID, from_chat_id=user_chat_id, message_id=source_message_id)
+    except Exception as exc:
+        api("sendMessage", chat_id=ADMIN_CHAT_ID, text=f"放行 #{record_id} 失败：{type(exc).__name__}。原消息可能已不可访问。")
+        return True
+    now = int(time.time())
+    con.execute("INSERT OR REPLACE INTO relay_map VALUES (?, ?, ?)", (forwarded["message_id"], user_chat_id, now))
+    con.execute("UPDATE contacts SET last_admin_message_id = ? WHERE user_chat_id = ?", (forwarded["message_id"], user_chat_id))
+    con.execute("UPDATE ad_quarantine SET status = 'released' WHERE id = ?", (record_id,))
+    con.commit()
+    api("sendMessage", chat_id=ADMIN_CHAT_ID, text=f"已放行 #{record_id}（{label}）；回复该转发消息可联系对方。")
+    return True
+
 def notify_daily_ad_summary(con) -> None:
     local_day = time.strftime("%Y-%m-%d", time.localtime())
     state_key = "ad_summary_sent:" + local_day
@@ -209,8 +269,10 @@ def main():
                 chat = message.get("chat") or {}
                 chat_id = str(chat.get("id", ""))
                 if chat_id == ADMIN_CHAT_ID:
+                    if admin_ad_command(con, message):
+                        continue
                     if message.get("text", "").strip() in {"/start", "/help"}:
-                        api("sendMessage", chat_id=chat_id, text="回复某条转发消息即可联系对应用户。")
+                        api("sendMessage", chat_id=chat_id, text="回复某条转发消息即可联系对应用户。广告隔离：/ads [数量]、/release <ID>、/drop <ID>。")
                     else:
                         reply_to_user(con, message)
                 elif chat.get("type") == "private":
